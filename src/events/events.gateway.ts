@@ -29,7 +29,6 @@ export class EventsGateway implements OnGatewayInit, OnGatewayConnection, OnGate
 
     private connectedUsers = new Map<string, Set<string>>();
     private socketToUserId = new Map<string, string>();
-    private socketTimeouts = new Map<string, NodeJS.Timeout>();
     private socketLastActive = new Map<string, number>();
 
     constructor(
@@ -78,14 +77,6 @@ export class EventsGateway implements OnGatewayInit, OnGatewayConnection, OnGate
         } catch (error) {
             this.logger.warn(`Could not update online status for ${user.id}: ${String(error)}`);
         }
-
-        const timeout = setTimeout(() => {
-            this.logger.warn(`Connection timeout for ${client.id}`);
-            client.emit('connection_timeout', { message: 'Timeout waiting for joinchat' });
-            client.disconnect();
-        }, 200000); // 200s timeout
-
-        this.socketTimeouts.set(client.id, timeout);
     }
 
     async handleDisconnect(client: Socket) {
@@ -111,11 +102,6 @@ export class EventsGateway implements OnGatewayInit, OnGatewayConnection, OnGate
             this.socketToUserId.delete(client.id);
         }
 
-        const timeout = this.socketTimeouts.get(client.id);
-        if (timeout) {
-            clearTimeout(timeout);
-            this.socketTimeouts.delete(client.id);
-        }
         this.socketLastActive.delete(client.id);
     }
 
@@ -131,11 +117,6 @@ export class EventsGateway implements OnGatewayInit, OnGatewayConnection, OnGate
 
     @SubscribeMessage('joinchat')
     async handleJoinChat(@MessageBody() data: any, @ConnectedSocket() client: Socket) {
-        const timeout = this.socketTimeouts.get(client.id);
-        if (timeout) {
-            clearTimeout(timeout);
-            this.socketTimeouts.delete(client.id);
-        }
         const conversationId = data?.conversationId || data?.data?.conversationId;
         if (conversationId) {
             const userId = this.socketToUserId.get(client.id);
