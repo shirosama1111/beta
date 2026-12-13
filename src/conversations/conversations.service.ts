@@ -387,7 +387,11 @@ export class ConversationsService implements IConversationQuery, IConversationCo
     private async findConversation(user: User, partnerId?: string, conversationId?: string) {
         if (conversationId) {
             return this.prisma.conversation.findFirst({
-                where: { id: conversationId, isDeleted: false },
+                where: {
+                    id: conversationId,
+                    isDeleted: false,
+                    OR: [{ partnerAId: user.id }, { partnerBId: user.id }],
+                },
             });
         }
 
