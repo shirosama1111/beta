@@ -1,222 +1,147 @@
-# Tạo Media/Grading Server chạy local
+Hệ thống này gồm 2 service chạy song song:
+1. Media/Grading Server (Python + FastAPI): Nhận video, chạy mô hình GVHMR trên GPU NVIDIA để trích xuất pose 3D và tính điểm bằng DTW.
+2. NestJS Backend: Nhận request từ frontend, gửi video sang Media Server, tạo grading job, polling kết quả và trả điểm về frontend.
+Bạn cần khởi động Media Server trước, sau đó mới khởi động NestJS.
+1. Cấu trúc hệ thống
+Frontend
 
-Tài liệu này mô tả cách dựng một service local tương thích với backend trong repository `shirosama1111/beta`. Backend NestJS không tự lưu video hoặc chạy mô hình AI: nó gọi các API Media/Grading bên ngoài. Tài liệu này là hợp đồng và kế hoạch triển khai; để chấm AI thật cần có model, weights và code xử lý pose phù hợp. Server giả bên dưới chỉ dùng để kiểm tra tích hợp, không tạo điểm AI có ý nghĩa.
+Upload video / Xem kết quả
 
-## 1. Kiến trúc cần tạo
 
-Tạo một service riêng, ví dụ bằng Python + FastAPI, chạy tại `http://localhost:8000`, gồm hai phần:
+NestJS Backend
 
-1. **Media API**: nhận video upload, lưu file local, trả ID; cho phép tải video theo ID.
-2. **Grading API**: nhận hai video ID (video mẫu của GV và video nộp của HV), chạy inference, lưu job/result và cho backend kiểm tra trạng thái.
+Port tùy cấu hình · Gọi API và polling
 
-Luồng tích hợp hiện tại:
 
-```text
-Frontend -> NestJS add_post
-             -> Media API upload video trái/phải
-             -> lưu URL có video ID vào PostgreSQL
-             -> gọi Grading API cho cặp video GV/HV (trái), rồi cặp (phải)
-             -> polling trạng thái từng job
-             -> ghi điểm trung bình vào comment
-```
+FastAPI Media/Grading Server
 
-Backend trích ID từ URL dạng `/videos/{id}/...`. Hãy trả ID đơn giản, không chứa dấu `/`.
+127.0.0.1:8000 · Lưu video · Xử lý job
 
-## 2. API contract bắt buộc
 
-Các route và field dưới đây lấy từ `src/posts/media.service.ts` và `src/posts/posts.service.ts`.
+NVIDIA GPU + GVHMR + SMPL/SMPL-X
 
-### Upload video
+Pose estimation 3D → Joint comparison → DTW → Score
 
-`POST /v1/videos/upload`, `multipart/form-data`, field tên `file`.
 
-Headers:
+2. Chuẩn bị môi trường
+Trước tiên, kiểm tra máy có GPU NVIDIA và CUDA hay không.
 
-```http
-X-WHAM-Subject: <subject>
-X-WHAM-Api-Key: <api-key>
-```
+Mở PowerShell:
+nvidia-smi
 
-Response thành công cần có một trong hai field:
 
-```json
-{"video_id":"<id>"}
-```
+Nếu thành công, bạn sẽ thấy:
+- Tên GPU.
+- Driver Version.
+- CUDA Version.
+- GPU Memory.
+Tiếp theo kiểm tra Python:
+python --version
 
-hoặc:
 
-```json
-{"id":"<id>"}
-```
+Lưu ý: GVHMR có yêu cầu riêng về phiên bản Python, PyTorch, CUDA và các thư viện. Không nên tự cài phiên bản mới nhất nếu README yêu cầu phiên bản cụ thể.
+3. Chạy Media/Grading Server
+Mở terminal thứ nhất.
 
-Backend lưu URL proxy dạng `http://localhost:3000/it4788/videos/<id>/stream`.
+Di chuyển vào thư mục:
+cd "đường_dẫn_project\media-grading-server"
 
-### Download video
 
-`GET /v1/videos/{video_id}/download`, cùng hai header xác thực trên. Response phải trả bytes của video. Backend có thể gửi header `Range`; hỗ trợ `206 Partial Content` và `Content-Range` là nên làm để stream video hiệu quả. Bản local đơn giản có thể trả toàn bộ file với HTTP 200 nếu kích thước test nhỏ.
-
-### Tạo grading job
-
-`POST /v1/pose-grade/jobs`, JSON body:
-
-```json
-{
-  "source_video_id_a": "<video-mau-cua-giao-vien>",
-  "source_video_id_b": "<video-nop-cua-hoc-vien>"
-}
-```
-
-Kèm `X-WHAM-Subject`, `X-WHAM-Api-Key`. Response:
-
-```json
-{"job_id":"<job-id>","status":"queued"}
-```
-
-Backend tiếp tục gọi API trạng thái job, nên cần trả `job_id`.
-
-### Lấy trạng thái job
-
-`GET /v1/jobs/{job_id}`, cùng hai header xác thực.
-
-Đang xử lý:
-
-```json
-{"status":"running"}
-```
-
-Hoàn tất:
-
-```json
-{
-  "status":"success",
-  "job_output":{"score":85,"raw_distance":0.12}
-}
-```
-
-Thất bại:
-
-```json
-{
-  "status":"failed",
-  "error_summary":"Mô tả lỗi để debug"
-}
-```
-
-`score` và `raw_distance` phải là số. Backend tính điểm trung bình của hai job (trái/phải). Backend hiện đợi 3 giây trước mỗi lần kiểm tra và chỉ thử tối đa 3 lần, tức chỉ polling khoảng 9 giây. Vì vậy hãy hoàn thành job nhanh hơn khoảng thời gian này, hoặc tăng thời gian/số lần polling trong `src/posts/posts.service.ts` cho model chạy lâu.
-
-## 3. Tạo server local theo từng bước
-
-### Bước 1: tạo project Python
-
-Ví dụ dùng Python 3.11+ và virtual environment:
-
-```bash
-mkdir local-media-grading
-cd local-media-grading
+Tạo virtual environment:
 python -m venv .venv
-```
 
-Kích hoạt môi trường:
 
-```bash
-# macOS/Linux
-source .venv/bin/activate
+Kích hoạt:
+.\.venv\Scripts\Activate.ps1
 
-# Windows PowerShell
-.venv\\Scripts\\Activate.ps1
-```
 
-Cài framework và thư viện xử lý multipart:
+Cài thư viện theo README của service.
 
-```bash
-pip install fastapi uvicorn python-multipart
-```
+Nếu README hướng dẫn cài bằng requirements:
+python -m pip install -r requirements.txt
 
-### Bước 2: xây Media API
 
-- Tạo thư mục lưu video, ví dụ `./data/videos`.
-- Dùng UUID làm video ID; không dùng tên file do client gửi làm đường dẫn lưu trực tiếp.
-- Khi upload, ghi bytes vào ổ đĩa và trả `{ "video_id": "..." }`.
-- Khi download, chỉ đọc ID đã lưu, trả đúng content type.
-- Kiểm tra API key/subject ở middleware hoặc dependency. Không để key thật trong source code.
-- Giới hạn kích thước file và loại file; chỉ bind service local vào `127.0.0.1` nếu không cần truy cập từ máy khác.
+Cài thêm dependencies phục vụ test:
+python -m pip install -r requirements-dev.txt
 
-### Bước 3: tạo Grading API
 
-- `POST /v1/pose-grade/jobs`: xác thực hai ID tồn tại, tạo job ID, đưa công việc vào background queue, trả ngay `job_id`.
-- Worker đọc hai video từ kho media, giải mã frame, chạy model pose và tính điểm/khoảng cách.
-- Lưu trạng thái job `queued` → `running` → `success` hoặc `failed`.
-- `GET /v1/jobs/{job_id}` trả đúng các JSON ví dụ ở phần API contract.
-- Xử lý lỗi model/codec/memory rõ ràng trong log và `error_summary`; không trả điểm giả như điểm AI thật.
+Quan trọng: Trước khi chạy, bạn cần hoàn thành các bước cài đặt GVHMR, CUDA, checkpoint và SMPL/SMPL-X theo README. Đây là phần quan trọng nhất, vì thiếu model assets thì server có thể chạy nhưng không inference được.
+Cấu hình file .env
+Trong thư mục Media Server, cấu hình các biến tương ứng:
+MEDIA_API_KEY=your_private_secret_key
+MEDIA_API_SUBJECT=local-development
 
-Để kiểm tra riêng kết nối trước khi có model, có thể tạm thời cho worker trả `{score: 0, raw_distance: 0}` và ghi rõ đây là **stub/mock**. Không dùng kết quả đó để đánh giá người dùng. Stub chỉ xác nhận request, upload, download và polling hoạt động.
 
-### Bước 4: tích hợp model AI thật
+Hai giá trị này phải khớp với cấu hình NestJS.
+Khởi động server
+Sử dụng đúng lệnh khởi động được hướng dẫn trong README. Ví dụ nếu entrypoint là app.py:
+python app.py
 
-Model phải có hàm/adapter tương đương:
 
-```python
-def grade(reference_video_path: str, student_video_path: str) -> dict:
-    # TODO: giải mã video, chạy pose estimation, đồng bộ/so khớp động tác,
-    # chuẩn hóa khoảng cách, chuyển khoảng cách thành score theo rubric.
-    return {"score": score, "raw_distance": distance}
-```
+Hoặc nếu README sử dụng Uvicorn:
+uvicorn app:app --host 127.0.0.1 --port 8000
 
-Cần xác định rõ: loại động tác hỗ trợ, FPS/kích thước đầu vào, model weights, cách đồng bộ hai video, công thức điểm, ngưỡng lỗi và quyền sử dụng model. Repository backend không chứa các thành phần này, do đó không thể suy ra thuật toán hoặc tạo AI grading thật chỉ từ cấu hình API.
 
-## 4. Cấu hình NestJS để gọi server local
+Kiểm tra:
+http://127.0.0.1:8000/health
 
-Trong `.env` tại thư mục backend:
 
-```dotenv
+Server cần hiển thị trạng thái cấu hình và khả năng nhận diện GPU.
+4. Chạy NestJS Backend
+Mở terminal thứ hai tại thư mục gốc của repository NestJS.
+
+Cài dependencies:
+npm install
+
+
+Mở file .env, thêm:
 MEDIA_BASE_URL=http://localhost:8000
-MEDIA_API_KEY=local-dev-key
-MEDIA_API_SUBJECT=local-dev
-SERVER_URL=http://localhost:3000
-```
+MEDIA_API_KEY=your_private_secret_key
+MEDIA_API_SUBJECT=local-development
 
-Khởi động Media/Grading Server trước, ví dụ:
+POSE_GRADING_MAX_WAIT_MS=3600000
+POSE_GRADING_POLL_INTERVAL_MS=3000
 
-```bash
-uvicorn app:app --host 127.0.0.1 --port 8000 --reload
-```
 
-Sau đó khởi động backend:
+Hai biến MEDIA_API_KEY và MEDIA_API_SUBJECT phải giống hệt Media Server.
 
-```bash
+Khởi động NestJS:
 npm run start:dev
-```
 
-Nếu backend chạy trong Docker còn Media Server chạy trực tiếp trên host, `localhost:8000` bên trong container sẽ trỏ về container backend, không phải host. Trên Docker Desktop có thể thử `http://host.docker.internal:8000`; trên Linux cần cấu hình host gateway/network phù hợp. Kiểm tra kết nối từ đúng môi trường backend đang chạy.
 
-## 5. Kiểm tra tuần tự
+Nếu thành công, NestJS sẽ khởi động và kết nối đến Media Server.
+5. Kiểm tra hệ thống
+Trước tiên, chạy test Media Server:
+python -m pip install -r requirements-dev.txt
 
-1. Kiểm tra service khởi động: `curl http://localhost:8000/docs` (FastAPI mặc định có OpenAPI UI).
-2. Upload một video nhỏ bằng đúng field `file`, xác nhận response có `video_id` hoặc `id`.
-3. Gọi `GET /v1/videos/{id}/download`, xác nhận file trả về hợp lệ.
-4. Gọi `POST /v1/pose-grade/jobs` với hai ID đã upload.
-5. Poll `GET /v1/jobs/{job_id}` tới `success` hoặc `failed`.
-6. Thử luồng `add_post` từ backend với cả hai video. Với HV, cần `exercise_id` và `course_id` hợp lệ; hai video GV dùng làm bài mẫu cũng phải được upload và có thể tải bởi grading worker.
-7. Gọi `get_comment` để đọc kết quả; backend chạy grading nền.
+python -m unittest discover -s tests -v
 
-Ví dụ test upload (thay key/subject theo `.env`):
 
-```bash
-curl -X POST http://localhost:8000/v1/videos/upload \\
-  -H 'X-WHAM-Subject: local-dev' \\
-  -H 'X-WHAM-Api-Key: local-dev-key' \\
-  -F 'file=@sample.mp4'
-```
+Sau đó chạy test NestJS:
+npm test -- --runInBand test/posts/posts.service.spec.ts
 
-## 6. An toàn và giới hạn local
 
-- Chỉ dùng video có quyền sử dụng; đây là dữ liệu cá nhân/sinh trắc học nhạy cảm.
-- Không expose server không xác thực ra mạng công cộng. Dùng key riêng cho local, không tái sử dụng credential production.
-- Không lưu file vô hạn: thêm giới hạn dung lượng, dọn file/job cũ và tránh ghi dữ liệu nhạy cảm vào log.
-- Thực hiện kiểm tra định dạng và giới hạn upload; không tin tên file hoặc MIME type do client cung cấp.
-- Thêm hàng đợi/giới hạn concurrency nếu inference dùng GPU hoặc RAM lớn.
-- Backend hiện chỉ chờ tối đa khoảng 9 giây cho mỗi job; model lâu hơn có thể bị backend đánh dấu thất bại dù job vẫn chạy. Cần tăng polling hoặc chuyển sang callback/queue có thời gian chờ phù hợp.
+Build backend:
+npm run build
 
-## Tóm tắt
 
-Không có Media/Grading Server thì không thể upload video theo luồng hiện tại hoặc lấy điểm AI thật. Cần tự triển khai service theo API contract ở trên và tích hợp một model grading thực sự. Có thể làm server mock trước để kiểm thử tích hợp, nhưng mock chỉ xác nhận luồng API, không phải AI.
+6. Luồng xử lý khi upload video
+Ví dụ người dùng upload hai video để so sánh:
+1. Upload video A và B
+   
+   NestJS gửi video đến POST /v1/videos/upload.
+2. Nhận video ID
+   
+   Media Server lưu video trên ổ cứng và trả về video_id.
+3. Tạo grading job
+   
+   NestJS gọi POST /v1/pose-grade/jobs với hai video ID.
+4. GPU xử lý
+   
+   GVHMR trích xuất pose 3D, hệ thống so sánh joints và tính DTW.
+5. Polling kết quả
+   
+   NestJS gọi GET /v1/jobs/{job_id} mỗi khoảng 3 giây ban đầu, tăng dần tối đa 15 giây.
+6. Trả điểm
+   
+   Khi job thành công, nhận score và raw_distance, sau đó backend tổng hợp điểm.

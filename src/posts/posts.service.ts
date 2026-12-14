@@ -1578,27 +1578,52 @@ export class PostsService implements IPostQuery, IPostCommand {
         const jobData = (await response.json()) as { job_id: string; status: string };
         const jobId = jobData.job_id;
 
-        let attempts = 0;
-        const maxAttempts = 3;
-        let success = false;
-        let score = 0;
-        let rawDistance = 0;
+         if (!jobId) {
+            throw new Error('Grading server did not return a job_id.');
+        }
+        const maxWaitMs = Number(process.env.POSE_GRADING_MAX_WAIT_MS ?? 70 * 60 * 1000);
+        const initialPollIntervalMs = Number(process.env.POSE_GRADING_POLL_INTERVAL_MS ?? 3000);
+        if (
+            !Number.isFinite(maxWaitMs) ||
+            maxWaitMs <= 0 ||
+            !Number.isFinite(initialPollIntervalMs) ||
+            initialPollIntervalMs <= 0
+        ) {
+            throw new Error('Pose grading polling timeout and interval must be positive finite numbers.');
+        }
+        const deadline = Date.now() + maxWaitMs;
+        const maxPollIntervalMs = 15000;
+        let pollIntervalMs = Math.min(initialPollIntervalMs, maxPollIntervalMs);
+        while (Date.now() < deadline) {
+            await new Promise((resolve) =>
+                setTimeout(resolve, Math.min(pollIntervalMs, deadline - Date.now())),
+            );
+            if (Date.now() >= deadline) {
+                break;
+            }
 
-        while (attempts < maxAttempts) {
-            attempts++;
-            await new Promise((resolve) => setTimeout(resolve, 3000));
-
-            const checkResponse = await fetch(`${baseUrl}/v1/jobs/${jobId}`, {
-                method: 'GET',
-                headers: {
-                    accept: 'application/json',
-                    'X-WHAM-Subject': subject,
-                    'X-WHAM-Api-Key': apiKey,
-                },
-            });
+        let checkResponse: Response;
+            try {
+                checkResponse = await fetch(`${baseUrl}/v1/jobs/${jobId}`, {
+                    method: 'GET',
+                    headers: {
+                        accept: 'application/json',
+                        'X-WHAM-Subject': subject,
+                        'X-WHAM-Api-Key': apiKey,
+                    },
+                    signal: AbortSignal.timeout(
+                        Math.max(1, Math.min(2147483647, deadline - Date.now())),
+                    ),
+                });
+            } catch (error) {
+                console.error(`[PoseGrade] Error checking job status: ${String(error)}`);
+                pollIntervalMs = Math.min(Math.ceil(pollIntervalMs * 1.5), maxPollIntervalMs);
+                continue;
+            }
 
             if (!checkResponse.ok) {
                 console.error(`[PoseGrade] Error checking job status: ${checkResponse.statusText}`);
+                pollIntervalMs = Math.min(Math.ceil(pollIntervalMs * 1.5), maxPollIntervalMs);
                 continue;
             }
 
@@ -1608,17 +1633,24 @@ export class PostsService implements IPostQuery, IPostCommand {
                 error_summary?: string;
             };
 
-            // eslint-disable-next-line no-console
-            console.log(
-                `[PoseGrade] Checking job ${jobId} status, attempt ${attempts}/${maxAttempts}: ${checkData.status}`,
-            );
-
             if (checkData.status === 'success') {
-                success = true;
-                score = checkData.job_output?.score ?? 0;
-                rawDistance = checkData.job_output?.raw_distance ?? 0;
-                break;
-            } else if (checkData.status === 'failed') {
+                const score = checkData.job_output?.score;
+                const rawDistance = checkData.job_output?.raw_distance;
+                if (
+                    typeof score !== 'number' ||
+                    !Number.isFinite(score) ||
+                    typeof rawDistance !== 'number' ||
+                    !Number.isFinite(rawDistance)
+                ) {
+                    throw new Error(`Grading job ${jobId} returned an invalid score or raw_distance.`);
+                }
+                if (checkData.status !== 'queued' && checkData.status !== 'running') {
+                    throw new Error(`Grading job ${jobId} returned an unknown status: ${checkData.status}`);
+                }
+            pollIntervalMs = Math.min(Math.ceil(pollIntervalMs * 1.5), maxPollIntervalMs);
+                return { score, rawDistance };
+            }
+            if (checkData.status === 'failed') {
                 console.error(`[PoseGrade] Job ${jobId} failed on server.`);
                 let errMsg = checkData.error_summary || 'Job failed on server';
                 try {
@@ -1632,12 +1664,7 @@ export class PostsService implements IPostQuery, IPostCommand {
                 throw new Error(errMsg);
             }
         }
-
-        if (!success) {
-            throw new Error(`Job ${jobId} did not complete successfully.`);
-        }
-
-        return { score, rawDistance };
+            throw new Error(`Grading job ${jobId} timed out after ${maxWaitMs} ms.`);
     }
 
     async triggerPoseGrading(studentPostId: string): Promise<void> {

@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+data/
+work/
+/media-grading-server/.venv
+/media-grading-server/__pycache__
+/media-grading-server/data
+/media-grading-server/work
