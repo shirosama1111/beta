@@ -11,6 +11,7 @@ import { AuthModule } from './auth/auth.module.ts';
 import { SettingsModule } from './settings/settings.module.ts';
 import { CoursesModule } from './courses/courses.module.ts';
 import { SearchModule } from './search/search.module.ts';
+import { GradingModule } from './grading/grading.module.ts';
 
 @Module({
     imports: [
@@ -29,6 +30,7 @@ import { SearchModule } from './search/search.module.ts';
         PostsModule,
         SettingsModule,
         CoursesModule,
+        GradingModule,
     ],
 })
 export class AppModule {}

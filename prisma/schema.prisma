@@ -169,6 +169,13 @@ model Post {
   leftVideoThumb  String?   @map("left_video_thumb") @db.VarChar
   rightVideoThumb String?   @map("right_video_thumb") @db.VarChar
   isLocked     Boolean   @default(false) @map("is_locked")
+  // Pose3D của video chuẩn do GV đăng (client PC tạo và gửi lên). Dạng {fps, model, source, frames}.
+  timeSeriesPoses Json?  @map("time_series_poses")
+  // Trạng thái chấm điểm của bài nộp HV: NONE | PENDING | GRADING | DONE | FAILED
+  gradingStatus   String   @default("NONE") @map("grading_status") @db.VarChar(16)
+  gradingResultFile String? @map("grading_result_file") @db.VarChar
+  gradingError    String?  @map("grading_error") @db.VarChar
+  gradedAt        DateTime? @map("graded_at") @db.Timestamptz
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
   updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz
 
@@ -176,6 +183,7 @@ model Post {
   comments Comment[]
   reports  Report[]
 
+  @@index([ownerId, gradingStatus])
   @@map("posts")
 }
 

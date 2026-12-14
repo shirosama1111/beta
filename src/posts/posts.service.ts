@@ -10,6 +10,7 @@ import { MediaService } from './media.service';
 import { EventsGateway } from '../events/events.gateway.ts';
 import { SearchService } from '../search/search.service.ts';
 import 'multer';
+import { GRADING_STATUS, resolveGradingMode } from '../grading/grading-mode.ts';
 
 // Fixed UUID of the system bot user seeded via migration.
 // This account is the author of all auto-generated score comments.
@@ -54,13 +55,17 @@ export class PostsService implements IPostQuery, IPostCommand {
             throw new ApiException(ResponseCode.ACCOUNT_LOCKED, 'Account is locked');
         }
 
-        // Both left_video and right_video are required
-        if (!left_video || !right_video) {
+        // Cho phép đăng 1 video (trái hoặc phải) hoặc cả hai, nhưng phải có ít nhất 1 video
+        if (!left_video && !right_video) {
             throw new ApiException(
                 ResponseCode.MISSING_PARAMETER,
-                'Both left_video and right_video are required',
+                'At least one of left_video or right_video is required',
             );
         }
+
+        const gradingMode = resolveGradingMode(
+            this.configService?.get<string>('GRADING_MODE') ?? process.env.GRADING_MODE,
+        );
 
         if (user.role === 'HV') {
             // If student is posting, exercise_id and course_id are mandatory (NN: X)
@@ -155,16 +160,30 @@ export class PostsService implements IPostQuery, IPostCommand {
                 rightVideo: rightVideoUrl || null,
                 leftVideoThumb: leftVideoThumbUrl || null,
                 rightVideoThumb: rightVideoThumbUrl || null,
+                gradingStatus:
+                    user.role === 'HV' && exercise_id
+                        ? gradingMode === 'server'
+                            ? GRADING_STATUS.GRADING
+                            : GRADING_STATUS.PENDING
+                        : GRADING_STATUS.NONE,
             },
         });
 
         await this.searchService.indexPost(post);
 
-        // Trigger pose grading in background if this is a student's submission to a teacher's exercise
+        // Bài nộp của HV: chế độ server chấm ngay trên media-grading-server,
+        // chế độ client báo cho phần mềm PC của HV tải video về chấm.
         if (user.role === 'HV' && post.exerciseId) {
-            this.triggerPoseGrading(post.id).catch((err) => {
-                console.error('[PoseGrade] Background grading initialization failed:', err);
-            });
+            if (gradingMode === 'server') {
+                this.triggerPoseGrading(post.id).catch((err) => {
+                    console.error('[PoseGrade] Background grading initialization failed:', err);
+                });
+            } else {
+                this.eventsGateway?.sendToUser(user.id, 'grading_task', {
+                    post_id: post.id,
+                    exercise_id: post.exerciseId,
+                });
+            }
         }
 
         if (user.role === 'GV') {
@@ -1578,7 +1597,7 @@ export class PostsService implements IPostQuery, IPostCommand {
         const jobData = (await response.json()) as { job_id: string; status: string };
         const jobId = jobData.job_id;
 
-         if (!jobId) {
+        if (!jobId) {
             throw new Error('Grading server did not return a job_id.');
         }
         const maxWaitMs = Number(process.env.POSE_GRADING_MAX_WAIT_MS ?? 70 * 60 * 1000);
@@ -1589,7 +1608,9 @@ export class PostsService implements IPostQuery, IPostCommand {
             !Number.isFinite(initialPollIntervalMs) ||
             initialPollIntervalMs <= 0
         ) {
-            throw new Error('Pose grading polling timeout and interval must be positive finite numbers.');
+            throw new Error(
+                'Pose grading polling timeout and interval must be positive finite numbers.',
+            );
         }
         const deadline = Date.now() + maxWaitMs;
         const maxPollIntervalMs = 15000;
@@ -1602,7 +1623,7 @@ export class PostsService implements IPostQuery, IPostCommand {
                 break;
             }
 
-        let checkResponse: Response;
+            let checkResponse: Response;
             try {
                 checkResponse = await fetch(`${baseUrl}/v1/jobs/${jobId}`, {
                     method: 'GET',
@@ -1642,12 +1663,10 @@ export class PostsService implements IPostQuery, IPostCommand {
                     typeof rawDistance !== 'number' ||
                     !Number.isFinite(rawDistance)
                 ) {
-                    throw new Error(`Grading job ${jobId} returned an invalid score or raw_distance.`);
+                    throw new Error(
+                        `Grading job ${jobId} returned an invalid score or raw_distance.`,
+                    );
                 }
-                if (checkData.status !== 'queued' && checkData.status !== 'running') {
-                    throw new Error(`Grading job ${jobId} returned an unknown status: ${checkData.status}`);
-                }
-            pollIntervalMs = Math.min(Math.ceil(pollIntervalMs * 1.5), maxPollIntervalMs);
                 return { score, rawDistance };
             }
             if (checkData.status === 'failed') {
@@ -1663,8 +1682,15 @@ export class PostsService implements IPostQuery, IPostCommand {
                 }
                 throw new Error(errMsg);
             }
+            if (checkData.status !== 'queued' && checkData.status !== 'running') {
+                throw new Error(
+                    `Grading job ${jobId} returned an unknown status: ${checkData.status}`,
+                );
+            }
+            // Job vẫn đang chờ/chạy: giãn dần khoảng thời gian hỏi lại
+            pollIntervalMs = Math.min(Math.ceil(pollIntervalMs * 1.5), maxPollIntervalMs);
         }
-            throw new Error(`Grading job ${jobId} timed out after ${maxWaitMs} ms.`);
+        throw new Error(`Grading job ${jobId} timed out after ${maxWaitMs} ms.`);
     }
 
     async triggerPoseGrading(studentPostId: string): Promise<void> {
@@ -1690,20 +1716,25 @@ export class PostsService implements IPostQuery, IPostCommand {
             return;
         }
 
-        const studentLeftVideoId = this.extractVideoId(studentPost.leftVideo);
-        const studentRightVideoId = this.extractVideoId(studentPost.rightVideo);
-        const teacherLeftVideoId = this.extractVideoId(exercisePost.leftVideo);
-        const teacherRightVideoId = this.extractVideoId(exercisePost.rightVideo);
+        const sides: { label: string; student?: string | null; teacher?: string | null }[] = [
+            {
+                label: 'Video trái',
+                student: this.extractVideoId(studentPost.leftVideo),
+                teacher: this.extractVideoId(exercisePost.leftVideo),
+            },
+            {
+                label: 'Video phải',
+                student: this.extractVideoId(studentPost.rightVideo),
+                teacher: this.extractVideoId(exercisePost.rightVideo),
+            },
+        ];
+        // Chỉ chấm những phía mà cả HV và GV đều có video
+        const pairs = sides.filter((side) => side.student && side.teacher);
 
-        if (
-            !studentLeftVideoId ||
-            !studentRightVideoId ||
-            !teacherLeftVideoId ||
-            !teacherRightVideoId
-        ) {
-            // eslint-disable-next-line no-console
-            console.log(
-                `[PoseGrade] Could not extract all required video IDs for student post ${studentPostId}`,
+        if (pairs.length === 0) {
+            await this.failGrading(
+                studentPostId,
+                'Không tìm thấy video của bạn khớp với video mẫu của giáo viên (trái/phải).',
             );
             return;
         }
@@ -1725,61 +1756,63 @@ export class PostsService implements IPostQuery, IPostCommand {
             // eslint-disable-next-line no-console
             console.log(`[PoseGrade] Submitting sequential jobs for student post ${studentPostId}`);
 
-            // Run grading jobs sequentially to prevent server / GPU overload
-            const leftResult = await this.runGradingJob(
-                baseUrl,
-                apiKey,
-                subject,
-                teacherLeftVideoId,
-                studentLeftVideoId,
-            );
-            const rightResult = await this.runGradingJob(
-                baseUrl,
-                apiKey,
-                subject,
-                teacherRightVideoId,
-                studentRightVideoId,
-            );
+            // Chạy tuần tự để tránh quá tải GPU
+            const results: { label: string; score: number; rawDistance: number }[] = [];
+            for (const pair of pairs) {
+                const result = await this.runGradingJob(
+                    baseUrl,
+                    apiKey,
+                    subject,
+                    pair.teacher as string,
+                    pair.student as string,
+                );
+                results.push({ label: pair.label, ...result });
+            }
 
-            const averageScore = (leftResult.score + rightResult.score) / 2;
+            const averageScore = results.reduce((sum, r) => sum + r.score, 0) / results.length;
             // eslint-disable-next-line no-console
             console.log(
-                `[PoseGrade] Both jobs successful! Left Score: ${leftResult.score}, Right Score: ${rightResult.score}, Avg: ${averageScore}`,
+                `[PoseGrade] Graded ${results.length} video(s) for post ${studentPostId}, avg: ${averageScore}`,
             );
 
-            // Create the comment on the student's post authored by the system bot user
             await this.prisma.comment.create({
                 data: {
                     postId: studentPostId,
                     authorId: SYSTEM_BOT_USER_ID,
                     score: averageScore.toString(),
-                    detailMistakes: `Left video raw distance: ${leftResult.rawDistance}. Right video raw distance: ${rightResult.rawDistance}.`,
+                    detailMistakes: results
+                        .map((r) => `${r.label}: khoảng cách ${r.rawDistance}.`)
+                        .join(' '),
                 },
             });
-
-            // eslint-disable-next-line no-console
-            console.log(
-                `[PoseGrade] Successfully saved AI grading comment for post ${studentPostId}`,
-            );
+            await this.prisma.post.update({
+                where: { id: studentPostId },
+                data: {
+                    gradingStatus: GRADING_STATUS.DONE,
+                    gradingError: null,
+                    gradedAt: new Date(),
+                },
+            });
         } catch (error) {
             console.error('[PoseGrade] Failed to complete pose grading:', error);
+            await this.failGrading(
+                studentPostId,
+                'Hệ thống chấm điểm tạm thời không khả dụng. Vui lòng thử lại sau.',
+            );
+        }
+    }
 
-            const commentContent =
-                'There are no longer any instances available with the requested specifications. Please refresh and try again.';
-
-            try {
-                await this.prisma.comment.create({
-                    data: {
-                        postId: studentPostId,
-                        authorId: SYSTEM_BOT_USER_ID,
-                        content: commentContent,
-                    },
-                });
-                // eslint-disable-next-line no-console
-                console.log(`[PoseGrade] Saved error comment for post ${studentPostId}`);
-            } catch (commentError) {
-                console.error('[PoseGrade] Failed to save error comment:', commentError);
-            }
+    private async failGrading(postId: string, message: string): Promise<void> {
+        try {
+            await this.prisma.post.update({
+                where: { id: postId },
+                data: { gradingStatus: GRADING_STATUS.FAILED, gradingError: message },
+            });
+            await this.prisma.comment.create({
+                data: { postId, authorId: SYSTEM_BOT_USER_ID, content: message },
+            });
+        } catch (commentError) {
+            console.error('[PoseGrade] Failed to record grading failure:', commentError);
         }
     }
 
@@ -1802,10 +1835,35 @@ export class PostsService implements IPostQuery, IPostCommand {
             },
         });
 
-        // Re-trigger grading in background
-        this.triggerPoseGrading(postId).catch((err) => {
-            console.error('[PoseGrade] Background regrade failed:', err);
-        });
+        const gradingMode = resolveGradingMode(
+            this.configService?.get<string>('GRADING_MODE') ?? process.env.GRADING_MODE,
+        );
+
+        if (gradingMode === 'server') {
+            await this.prisma.post.update({
+                where: { id: postId },
+                data: { gradingStatus: GRADING_STATUS.GRADING, gradingError: null },
+            });
+            // Re-trigger grading in background
+            this.triggerPoseGrading(postId).catch((err) => {
+                console.error('[PoseGrade] Background regrade failed:', err);
+            });
+        } else {
+            // Chế độ client: đưa bài về hàng chờ để phần mềm PC chấm lại
+            await this.prisma.post.update({
+                where: { id: postId },
+                data: {
+                    gradingStatus: GRADING_STATUS.PENDING,
+                    gradingError: null,
+                    gradingResultFile: null,
+                    gradedAt: null,
+                },
+            });
+            this.eventsGateway?.sendToUser(post.ownerId, 'grading_task', {
+                post_id: postId,
+                exercise_id: post.exerciseId ?? '',
+            });
+        }
 
         return {};
     }

@@ -49,7 +49,16 @@ describe('PostsService - addPost', () => {
             findUnique: jest.fn(),
             create: jest.fn(),
             count: jest.fn(),
+            update: jest.fn().mockResolvedValue({}),
         },
+        comment: {
+            create: jest.fn().mockResolvedValue({ id: 'comment-id' }),
+        },
+    };
+
+    const mockEventsGateway = {
+        emitNotification: jest.fn(),
+        sendToUser: jest.fn(),
     };
 
     const mockMediaService = {
@@ -69,7 +78,7 @@ describe('PostsService - addPost', () => {
         const module: TestingModule = await Test.createTestingModule({
             providers: [
                 PostsService,
-                { provide: EventsGateway, useValue: { emitNotification: jest.fn() } },
+                { provide: EventsGateway, useValue: mockEventsGateway },
                 {
                     provide: SearchService,
                     useValue: {
@@ -258,25 +267,43 @@ describe('PostsService - addPost', () => {
         ).rejects.toThrow('DB failure');
     });
 
-    it('Thiếu left_video trả về MISSING_PARAMETER', async () => {
+    it('Cho phép đăng bài chỉ có video trái', async () => {
         mockPrisma.user.findFirst.mockResolvedValue(mockTeacher);
+        mockPrisma.post.create.mockResolvedValue(mockCreatedPost);
 
-        const call = () =>
-            service.addPost('teacher-token', undefined, mockFile, 'content', 'slave-1');
+        const result = await service.addPost(
+            'teacher-token',
+            mockFile,
+            undefined,
+            'content',
+            'slave-1',
+        );
 
-        await expect(call()).rejects.toThrow(ApiException);
-        try {
-            await call();
-        } catch (e) {
-            expect((e as ApiException).code).toBe(ResponseCode.MISSING_PARAMETER);
-        }
+        expect(result).toEqual({ id: 'new-post-id' });
+        const data = mockPrisma.post.create.mock.calls[0][0].data;
+        expect(data.leftVideo).toBe('http://download-url.com/video');
+        expect(data.rightVideo).toBeNull();
+        expect(data.media).toHaveLength(1);
+        expect(mockMediaService.uploadFile).toHaveBeenCalledTimes(1);
     });
 
-    it('Thiếu right_video trả về MISSING_PARAMETER', async () => {
+    it('Cho phép đăng bài chỉ có video phải', async () => {
+        mockPrisma.user.findFirst.mockResolvedValue(mockTeacher);
+        mockPrisma.post.create.mockResolvedValue(mockCreatedPost);
+
+        await service.addPost('teacher-token', undefined, mockFile, 'content', 'slave-1');
+
+        const data = mockPrisma.post.create.mock.calls[0][0].data;
+        expect(data.leftVideo).toBeNull();
+        expect(data.rightVideo).toBe('http://download-url.com/video');
+        expect(data.media).toHaveLength(1);
+    });
+
+    it('Không có video nào trả về MISSING_PARAMETER', async () => {
         mockPrisma.user.findFirst.mockResolvedValue(mockTeacher);
 
         const call = () =>
-            service.addPost('teacher-token', mockFile, undefined, 'content', 'slave-1');
+            service.addPost('teacher-token', undefined, undefined, 'content', 'slave-1');
 
         await expect(call()).rejects.toThrow(ApiException);
         try {
@@ -284,6 +311,68 @@ describe('PostsService - addPost', () => {
         } catch (e) {
             expect((e as ApiException).code).toBe(ResponseCode.MISSING_PARAMETER);
         }
+        expect(mockPrisma.post.create).not.toHaveBeenCalled();
+    });
+
+    describe('bài nộp của học viên (GRADING_MODE)', () => {
+        const mockStudent = { ...mockTeacher, id: 'student-id', role: 'HV' };
+        const exercisePost = { id: 'exercise-id', ownerId: 'teacher-id', owner: { role: 'GV' } };
+
+        beforeEach(() => {
+            mockPrisma.user.findFirst.mockResolvedValue(mockStudent);
+            mockPrisma.post.findUnique.mockResolvedValue(exercisePost);
+            mockPrisma.post.create.mockResolvedValue({
+                ...mockCreatedPost,
+                exerciseId: 'exercise-id',
+            });
+        });
+
+        afterEach(() => {
+            delete process.env.GRADING_MODE;
+        });
+
+        it('chế độ client: đặt PENDING và báo cho client qua socket, không gọi server chấm', async () => {
+            const spy = jest.spyOn(service, 'triggerPoseGrading');
+
+            await service.addPost(
+                'student-token',
+                mockFile,
+                undefined,
+                'content',
+                'slave-1',
+                'teacher-id',
+                'exercise-id',
+                'master-1',
+            );
+
+            expect(mockPrisma.post.create.mock.calls[0][0].data.gradingStatus).toBe('PENDING');
+            expect(mockEventsGateway.sendToUser).toHaveBeenCalledWith(
+                'student-id',
+                'grading_task',
+                { post_id: 'new-post-id', exercise_id: 'exercise-id' },
+            );
+            expect(spy).not.toHaveBeenCalled();
+        });
+
+        it('chế độ server: đặt GRADING và chấm trên media-grading-server', async () => {
+            process.env.GRADING_MODE = 'server';
+            const spy = jest.spyOn(service, 'triggerPoseGrading').mockResolvedValue();
+
+            await service.addPost(
+                'student-token',
+                mockFile,
+                mockFile,
+                'content',
+                'slave-1',
+                'teacher-id',
+                'exercise-id',
+                'master-1',
+            );
+
+            expect(mockPrisma.post.create.mock.calls[0][0].data.gradingStatus).toBe('GRADING');
+            expect(spy).toHaveBeenCalledWith('new-post-id');
+            expect(mockEventsGateway.sendToUser).not.toHaveBeenCalled();
+        });
     });
 
     describe('triggerPoseGrading', () => {
@@ -315,11 +404,6 @@ describe('PostsService - addPost', () => {
             mockPrisma.post.findUnique
                 .mockResolvedValueOnce(studentPostMock)
                 .mockResolvedValueOnce(teacherPostMock);
-
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-            (mockPrisma as any).comment = {
-                create: jest.fn().mockResolvedValue({ id: 'comment-id' }),
-            };
 
             const mockFetch = jest.fn();
             mockFetch.mockResolvedValueOnce({
@@ -377,14 +461,95 @@ describe('PostsService - addPost', () => {
                 }),
             );
 
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-            expect((mockPrisma as any).comment.create).toHaveBeenCalledWith({
+            expect(mockPrisma.comment.create).toHaveBeenCalledWith({
                 data: {
                     postId: 'student-post-id',
                     authorId: SYSTEM_BOT_USER_ID,
                     score: '8.5',
-                    detailMistakes: 'Left video raw distance: 0.2. Right video raw distance: 0.1.',
+                    detailMistakes: 'Video trái: khoảng cách 0.2. Video phải: khoảng cách 0.1.',
                 },
+            });
+            expect(mockPrisma.post.update).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    where: { id: 'student-post-id' },
+                    data: expect.objectContaining({ gradingStatus: 'DONE' }),
+                }),
+            );
+        }, 15000);
+
+        it('chỉ chấm phía có đủ video ở cả HV và GV (HV nộp 1 video)', async () => {
+            mockPrisma.post.findUnique
+                .mockResolvedValueOnce({
+                    id: 'student-post-id',
+                    exerciseId: 'teacher-exercise-id',
+                    leftVideo: 'http://localhost:3000/it4788/videos/vid_student_left/stream',
+                    rightVideo: null,
+                    ownerId: 'student-id',
+                })
+                .mockResolvedValueOnce({
+                    id: 'teacher-exercise-id',
+                    leftVideo: 'http://localhost:3000/it4788/videos/vid_teacher_left/stream',
+                    rightVideo: 'http://localhost:3000/it4788/videos/vid_teacher_right/stream',
+                    ownerId: 'teacher-id',
+                });
+
+            const mockFetch = jest.fn();
+            mockFetch.mockResolvedValueOnce({
+                ok: true,
+                json: () => Promise.resolve({ job_id: 'job-left', status: 'queued' }),
+            } as Response);
+            mockFetch.mockResolvedValueOnce({
+                ok: true,
+                json: () =>
+                    Promise.resolve({
+                        status: 'success',
+                        job_output: { score: 70, raw_distance: 0.3 },
+                    }),
+            } as Response);
+            global.fetch = mockFetch;
+
+            await service.triggerPoseGrading('student-post-id');
+
+            expect(mockFetch).toHaveBeenCalledTimes(2);
+            expect(mockPrisma.comment.create).toHaveBeenCalledWith({
+                data: expect.objectContaining({
+                    score: '70',
+                    detailMistakes: 'Video trái: khoảng cách 0.3.',
+                }),
+            });
+        }, 15000);
+
+        it('báo lỗi tiếng Việt và đặt FAILED khi không có cặp video khớp', async () => {
+            mockPrisma.post.findUnique
+                .mockResolvedValueOnce({
+                    id: 'student-post-id',
+                    exerciseId: 'teacher-exercise-id',
+                    leftVideo: null,
+                    rightVideo: 'http://localhost:3000/it4788/videos/vid_student_right/stream',
+                    ownerId: 'student-id',
+                })
+                .mockResolvedValueOnce({
+                    id: 'teacher-exercise-id',
+                    leftVideo: 'http://localhost:3000/it4788/videos/vid_teacher_left/stream',
+                    rightVideo: null,
+                    ownerId: 'teacher-id',
+                });
+            const mockFetch = jest.fn();
+            global.fetch = mockFetch;
+
+            await service.triggerPoseGrading('student-post-id');
+
+            expect(mockFetch).not.toHaveBeenCalled();
+            expect(mockPrisma.post.update).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    data: expect.objectContaining({ gradingStatus: 'FAILED' }),
+                }),
+            );
+            expect(mockPrisma.comment.create).toHaveBeenCalledWith({
+                data: expect.objectContaining({
+                    authorId: SYSTEM_BOT_USER_ID,
+                    content: expect.stringContaining('video mẫu'),
+                }),
             });
         }, 15000);
     });

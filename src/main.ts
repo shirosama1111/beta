@@ -1,12 +1,15 @@
 import './polyfill.ts';
 
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module.ts';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter.ts';
 
 async function bootstrap() {
-    const app = await NestFactory.create(AppModule);
+    const app = await NestFactory.create<NestExpressApplication>(AppModule);
+    // Pose3D của video chuẩn có thể lên tới vài MB khi gửi dạng JSON.
+    app.useBodyParser('json', { limit: '20mb' });
 
     app.useGlobalPipes(
         new ValidationPipe({
